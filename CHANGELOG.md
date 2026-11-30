@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
+### Added
+- `Model Bypass` control: takes the NAM model out of the chain while keeping the gate,
+  tone stack and cab IR. The GUI's MODEL row gets an Active/Bypassed toggle like the IR row.
+  A bypassed or absent model reports zero latency to the host.
+
+### Fixed
+- Audio dropouts on hosts that stall the audio thread on parameter or latency changes:
+  - Latency changes are reported to the host from the loader thread, never from `run()`.
+  - Meters are output-only (no longer automatable) and are published at ~30 Hz instead of
+    every block.
+  - Replaced models and IRs are handed back through a ring of retire slots, so the audio
+    thread never frees anything inline.
+- CPU spikes as signals decay to silence: denormals are flushed to zero for the duration
+  of the audio callback (x86 and aarch64), and the host's FPU settings are restored on exit.
+
 ## [0.3.0] - 2026-06-06
 
 ### Added
