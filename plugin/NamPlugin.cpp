@@ -22,11 +22,48 @@
 #include "NoiseGate.h"
 #include "RecursiveLinearFilter.h"
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <pmmintrin.h>
+#include <xmmintrin.h>
+#endif
+
 START_NAMESPACE_DISTRHO
 
 static constexpr double kNormalizationTargetDb = -18.0;
 static constexpr double kDcBlockerFreqHz = 5.0;
 static constexpr double kGateOffDb = -100.0;
+
+// Flush-to-zero / denormals-are-zero for the duration of the audio callback.
+//
+// The model is a recursive network and the chain adds IIR stages (gate, tone stack, IR,
+// DC blocker). When the input decays toward silence their internal state decays into the
+// denormal range, where x86 traps to microcode and arithmetic runs 10-100x slower -- enough
+// to blow the block deadline for as long as the tail rings out. Restores the caller's
+// control word on exit so we never leak rounding-mode changes back into the host.
+struct ScopedNoDenormals
+{
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned int csr;
+    ScopedNoDenormals() noexcept
+        : csr(_mm_getcsr())
+    {
+        _mm_setcsr(csr | 0x8040u); // _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON
+    }
+    ~ScopedNoDenormals() noexcept { _mm_setcsr(csr); }
+#elif defined(__aarch64__)
+    unsigned long long fpcr;
+    ScopedNoDenormals() noexcept
+    {
+        __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+        __asm__ __volatile__("msr fpcr, %0" ::"r"(fpcr | (1ull << 24))); // FZ
+    }
+    ~ScopedNoDenormals() noexcept { __asm__ __volatile__("msr fpcr, %0" ::"r"(fpcr)); }
+#else
+    ScopedNoDenormals() noexcept {}
+#endif
+    ScopedNoDenormals(const ScopedNoDenormals&) = delete;
+    ScopedNoDenormals& operator=(const ScopedNoDenormals&) = delete;
+};
 
 class NamDpfPlugin : public Plugin
 {
@@ -36,8 +73,9 @@ public:
     {
         mGateTrigger.AddListener(&mGateGain);
         allocScratch(static_cast<int>(getBufferSize() > 0 ? getBufferSize() : 1024));
-        // The loader thread applies the Quality (slim) value to the active model off-RT.
-        mModelLoader.setPoll([this] { applySlim(); });
+        // The loader thread applies the Quality (slim) value to the active model off-RT,
+        // and reports latency changes to the host off the audio thread.
+        mModelLoader.setPoll([this] { applySlim(); publishLatency(); });
     }
 
 protected:
@@ -143,14 +181,18 @@ protected:
             parameter.symbol = "quality";
             parameter.ranges = ParameterRanges(1.0f, 0.0f, 1.0f); // only affects slimmable models
             break;
+        // Meters are read-only level displays, NOT automation targets. Marking them
+        // automatable makes the host wire them into its automation machinery and poll
+        // them; combined with a block-rate update from run() that drags the host's
+        // parameter lock onto the audio thread and stalls it.
         case kParamMeterIn:
-            parameter.hints = kParameterIsAutomatable | kParameterIsOutput;
+            parameter.hints = kParameterIsOutput;
             parameter.name = "Meter In";
             parameter.symbol = "meter_in";
             parameter.ranges = ParameterRanges(0.0f, 0.0f, 2.0f);
             break;
         case kParamMeterOut:
-            parameter.hints = kParameterIsAutomatable | kParameterIsOutput;
+            parameter.hints = kParameterIsOutput;
             parameter.name = "Meter Out";
             parameter.symbol = "meter_out";
             parameter.ranges = ParameterRanges(0.0f, 0.0f, 2.0f);
@@ -286,6 +328,7 @@ protected:
         mSampleRate = getSampleRate();
         mMaxBlock = static_cast<int>(getBufferSize());
         allocScratch(mMaxBlock);
+        mMeterPublishInterval = static_cast<uint32_t>(mSampleRate / 30.0);
 
         mGateTrigger.SetSampleRate(mSampleRate);
 
@@ -305,6 +348,7 @@ protected:
     void sampleRateChanged(double newRate) override
     {
         mSampleRate = newRate;
+        mMeterPublishInterval = static_cast<uint32_t>(mSampleRate / 30.0);
         mGateTrigger.SetSampleRate(mSampleRate);
         mDcBlocker.SetParams(recursive_linear_filter::HighPassParams(mSampleRate, kDcBlockerFreqHz));
         primeFilter(mDcBlocker, mMaxBlock);
@@ -320,6 +364,8 @@ protected:
     // --- Audio (real-time) --------------------------------------------------
     void run(const float** inputs, float** outputs, uint32_t frames) override
     {
+        const ScopedNoDenormals noDenormals;
+
         adoptPending();
         applyToneStack(false); // refresh biquads only if Bass/Mid/Treble changed
 
@@ -330,12 +376,10 @@ protected:
 
         // Report the model's latency only while it is actually in the path, so a bypassed
         // (or absent) model reports zero and the host's delay compensation stays aligned.
-        const uint32_t desiredLatency = modelActive ? mModelLatency : 0;
-        if (desiredLatency != mLatencyReported)
-        {
-            mLatencyReported = desiredLatency;
-            setLatency(desiredLatency);
-        }
+        // Only publish the value here -- setLatency() makes the host re-plan delay
+        // compensation and restart processing, which must not happen from the audio thread.
+        // publishLatency() picks this up on the loader thread.
+        mDesiredLatency.store(modelActive ? mModelLatency : 0, std::memory_order_relaxed);
 
         // Input gain, plus input calibration into the model's expected level.
         double inputDb = fInputGainDb;
@@ -426,9 +470,21 @@ private:
             pin = std::max(pin, std::fabs(in[i]));
             pout = std::max(pout, std::fabs(out[i]));
         }
+        // Peak-hold with decay tracks every block so no transient is missed...
         constexpr float release = 0.85f;
-        fMeterIn = pin > fMeterIn ? pin : fMeterIn * release;
-        fMeterOut = pout > fMeterOut ? pout : fMeterOut * release;
+        mMeterPeakIn = pin > mMeterPeakIn ? pin : mMeterPeakIn * release;
+        mMeterPeakOut = pout > mMeterPeakOut ? pout : mMeterPeakOut * release;
+
+        // ...but only publish at ~30Hz. Every value the host observes is a parameter
+        // change it has to process, and at block rate that is ~94/s per meter coming
+        // off the audio thread -- far more host-side work than a level display needs.
+        mMeterFrames += frames;
+        if (mMeterFrames >= mMeterPublishInterval)
+        {
+            mMeterFrames = 0;
+            fMeterIn = mMeterPeakIn;
+            fMeterOut = mMeterPeakOut;
+        }
     }
 
     void allocScratch(int n)
@@ -534,6 +590,18 @@ private:
             mIRLoader.retire(mIR.release());
     }
 
+    // Runs on the model loader thread (registered via setPoll). run() only publishes the
+    // desired latency; the actual setLatency() call happens here, off the audio thread,
+    // because it makes the host re-plan delay compensation and restart processing.
+    void publishLatency()
+    {
+        const uint32_t want = mDesiredLatency.load(std::memory_order_relaxed);
+        if (want == mLatencyReported)
+            return;
+        mLatencyReported = want;
+        setLatency(want);
+    }
+
     // Runs on the model loader thread (registered via setPoll). Applies the latest Quality
     // value to the active model when it changed. SetSlimmableSize is not RT-safe, so it must
     // not run on the audio thread; this thread also owns model freeing, so touching the active
@@ -559,7 +627,11 @@ private:
     float fOutputGainDb = 0.0f;
     int fOutputMode = kOutputRaw;
     float fInputCalibrationDb = 12.0f;
-    float fMeterIn = 0.0f, fMeterOut = 0.0f;
+    float fMeterIn = 0.0f, fMeterOut = 0.0f; // published to the host at ~30Hz
+    // Block-rate peak tracking behind the throttled publish above.
+    float mMeterPeakIn = 0.0f, mMeterPeakOut = 0.0f;
+    uint32_t mMeterFrames = 0;
+    uint32_t mMeterPublishInterval = 1600; // recomputed from sample rate (~30Hz)
 
     // tone-stack change tracking
     float mBassApplied = -1.0f, mMidApplied = -1.0f, mTrebleApplied = -1.0f;
@@ -586,8 +658,10 @@ private:
     // model calibration cache
     bool mModelHasLoudness = false, mModelHasInputLevel = false, mModelHasOutputLevel = false;
     double mModelLoudnessDb = 0.0, mModelInputLevelDb = 0.0, mModelOutputLevelDb = 0.0;
-    uint32_t mModelLatency = 0;    // active model's latency; 0 when none/bypassed
-    uint32_t mLatencyReported = 0; // last value pushed to setLatency()
+    uint32_t mModelLatency = 0; // active model's latency; 0 when none/bypassed
+    // Published by the audio thread, consumed by publishLatency() on the loader thread.
+    std::atomic<uint32_t> mDesiredLatency{0};
+    uint32_t mLatencyReported = 0; // last value pushed to setLatency(); loader-thread only
 
     // Quality (slim). mQuality/mQualitySeq written from the host thread, read by the loader
     // thread; mActiveModelPtr published by the audio thread; mSlimAppliedSeq is loader-only.
